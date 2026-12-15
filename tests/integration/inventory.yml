@@ -1,34 +1,41 @@
 all:
   children:
     windows:
-      hosts:
-        DC01:
-          ansible_host: 192.168.2.10
-          vagrant_box: jborean93/WindowsServer2022
-        DC02:
-          ansible_host: 192.168.2.11
-          domain_name_prefix: foo.
-          vagrant_box: jborean93/WindowsServer2022
-        DC03:
-          ansible_host: 192.168.2.12
-          domain_name_prefix: bar.
-          vagrant_box: jborean93/WindowsServer2022
-        # APP01:
-        #   ansible_host: 192.168.2.13
-        #   vagrant_box: jborean93/WindowsServer2022
+      children:
+        win_controller:
+          hosts:
+            DC01:
+              ansible_host: 192.168.2.10
+              vagrant_box: jborean93/WindowsServer2025
+        win_child_domains:
+          hosts:
+            DC02:
+              ansible_host: 192.168.2.11
+              domain_name_prefix: foo.
+              vagrant_box: jborean93/WindowsServer2025
+            DC03:
+              ansible_host: 192.168.2.12
+              domain_name_prefix: bar.
+              vagrant_box: jborean93/WindowsServer2025
+        # win_children:
+        #   hosts:
+        #     APP01:
+        #       ansible_host: 192.168.2.13
+        #       vagrant_box: jborean93/WindowsServer2025
       vars:
-        ansible_connection: winrm
-        ansible_winrm_transport: ntlm
+        ansible_connection: psrp
         ansible_port: 5985
 
     # linux:
-    #   hosts:
-    #     DEBIAN11-MIT:
-    #       ansible_host: 192.168.2.14
-    #       vagrant_box: generic/debian11
-    #     DEBIAN11-HEIMDAL:
-    #       ansible_host: 192.168.2.14
-    #       vagrant_box: generic/debian11
+    #   children:
+    #     linux_children:
+    #       hosts:
+    #         DEBIAN-MIT:
+    #           ansible_host: 192.168.2.14
+    #           vagrant_box: generic/debian12
+    #         DEBIAN-HEIMDAL:
+    #           ansible_host: 192.168.2.15
+    #           vagrant_box: generic/debian12
     #   vars:
     #     ansible_ssh_common_args: -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no
 

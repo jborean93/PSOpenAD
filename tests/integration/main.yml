@@ -4,18 +4,18 @@
 
   tasks:
   - name: create cert output folder
-    file:
+    ansible.builtin.file:
       path: '{{ playbook_dir }}/cert_setup'
       state: directory
 
   - name: create generate_cert script
-    template:
+    ansible.builtin.template:
       src: generate_cert.sh.j2
       dest: '{{ playbook_dir }}/cert_setup/generate_cert.sh'
       mode: '700'
 
   - name: generate CA and LDAPS certificates
-    shell: ./generate_cert.sh password
+    ansible.builtin.command: ./generate_cert.sh password
     args:
       creates: '{{ playbook_dir }}/cert_setup/complete.txt'
       chdir: '{{ playbook_dir }}/cert_setup'
@@ -27,64 +27,62 @@
   - windows
 
   tasks:
-  - name: get network connection names
-    win_shell: |
-      Get-CimInstance -ClassName Win32_NetworkAdapter -Filter "Netenabled='True'" | ForEach-Object -Process {
-        $config = Get-CimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter "Index='$($_.Index)'"
-        if ($config.IPAddress -contains '{{ ansible_host }}') {
-          $_.NetConnectionID
-        }
-      }
-    changed_when: false
-    register: raw_connection_name
+  - name: get network connection for private adapter
+    ansible.windows.win_powershell:
+      parameters:
+        IPAddress: '{{ ansible_host }}'
+      script: |
+        param($IPAddress)
 
-  - set_fact:
-      public_connection_name: '{{ raw_connection_name.stdout | trim }}'
+        $Ansible.Changed = $false
+
+        foreach ($instance in (Get-CimInstance -ClassName Win32_NetworkAdapter -Filter "Netenabled='True'")) {
+            $config = Get-CimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter "Index = '$($instance.Index)'"
+            if ($config.IPAddress -contains $IPAddress) {
+                $instance.NetConnectionID
+            }
+        }
+    register:
+      network_connection_name: _task.result.output[0]
 
   - name: copy CA certificate
-    win_copy:
+    ansible.windows.win_copy:
       src: '{{ playbook_dir }}/cert_setup/ca.pem'
       dest: C:\Windows\TEMP\ca.pem
 
   - name: import CA certificate to trusted root CA
-    win_certificate_store:
+    ansible.windows.win_certificate_store:
       path: C:\Windows\TEMP\ca.pem
       state: present
       store_location: LocalMachine
       store_name: Root
 
 - name: create root domain controller
-  hosts: DC01
+  hosts: win_controller
   gather_facts: no
   tags:
   - windows
 
   tasks:
   - name: set the DNS for the internal adapters to localhost
-    win_dns_client:
-      adapter_names:
-      - '{{ public_connection_name }}'
-      dns_servers:
-      - 127.0.0.1
+    ansible.windows.win_dns_client:
+      adapter_names: '{{ network_connection_name }}'
+      ipv4_addresses: 127.0.0.1
 
   - name: ensure domain exists and DC is promoted as a domain controller
-    win_domain:
+    microsoft.ad.domain:
       dns_domain_name: '{{ domain_name }}'
       safe_mode_password: '{{ domain_password }}'
-    register: domain_setup_res
-
-  - name: reboot after DC install
-    win_reboot:
-    when: domain_setup_res.reboot_required
+      reboot: true
 
   - name: install Active Directory Certificate Services
-    win_feature:
+    ansible.windows.win_feature:
       name: AD-Certificate
       state: present
     register: adcs_setup_res
 
   - name: reboot after ADCS install
-    win_reboot:
+    ansible.windows.win_reboot:
     when: adcs_setup_res.reboot_required
 
   - name: configure ADCS certification authority
@@ -146,17 +144,42 @@
     become_user: SYSTEM
 
   - name: create domain username
-    win_domain_user:
+    microsoft.ad.user:
       name: '{{ domain_username }}'
       upn: '{{ domain_user_upn }}'
       description: '{{ domain_username }} Domain Account'
       password: '{{ domain_password }}'
-      password_never_expires: yes
+      password_never_expires: true
       update_password: when_changed
       groups:
-      - Domain Admins
-      - Enterprise Admins
+        add:
+        - Domain Admins
+        - Enterprise Admins
       state: present
+
+  - name: test out domain user that was created
+    ansible.windows.win_whoami:
+    register: become_res
+    failed_when: become_res.upn != domain_user_upn
+    become: true
+    become_method: runas
+    vars:
+      ansible_become_user: '{{ domain_user_upn }}'
+      ansible_become_pass: '{{ domain_password }}'
+
+  # The KDS root key is needed to create and use gMSA/dMSA service accounts.
+  # effective_time_hours=0 backdates the key by 10 hours so it's usable
+  # straight away rather than waiting for the default replication window.
+  - name: create KDS root key if not present
+    microsoft.ad.kds_root_key:
+      effective_time_hours: 0
+      match_by: any
+      state: present
+    become: true
+    become_method: runas
+    vars:
+      ansible_become_user: '{{ domain_user_upn }}'
+      ansible_become_pass: '{{ domain_password }}'
 
   - name: request User certificate
     ansible.windows.win_powershell:
@@ -199,18 +222,18 @@
       ansible_become_pass: '{{ domain_password }}'
 
   - name: fetch certificate for user cert authentication
-    fetch:
+    ansible.builtin.fetch:
       src: C:\Windows\TEMP\user-{{ domain_username }}.pfx
       dest: '{{ playbook_dir }}/cert_setup/user-{{ domain_username }}.pfx'
       flat: yes
 
   - name: copy LDAPS certificate
-    win_copy:
-      src: '{{ playbook_dir }}/cert_setup/dc01.pfx'
+    ansible.windows.win_copy:
+      src: '{{ playbook_dir }}/cert_setup/{{ inventory_hostname | lower }}.pfx'
       dest: C:\Windows\TEMP\ldaps.pfx
 
   - name: import LDAPS certificate
-    win_certificate_store:
+    ansible.windows.win_certificate_store:
       path: C:\Windows\TEMP\ldaps.pfx
       password: password
       key_exportable: no
@@ -222,62 +245,45 @@
     register: ldaps_cert_info
 
   - name: register LDAPS certificate
-    win_shell: |
-      $dse = [adsi]'LDAP://localhost/rootDSE'
-      [void]$dse.Properties['renewServerCertificate'].Add(1)
-      $dse.CommitChanges()
+    ansible.windows.win_powershell:
+      script: |
+        $dse = [adsi]'LDAP://localhost/rootDSE'
+        [void]$dse.Properties['renewServerCertificate'].Add(1)
+        $dse.CommitChanges()
     when: ldaps_cert_info is changed
+    become: yes
+    become_method: runas
     vars:
-      ansible_become: yes
-      ansible_become_method: runas
       ansible_become_user: '{{ domain_user_upn }}'
       ansible_become_pass: '{{ domain_password }}'
 
-- name: create sub domains
-  hosts: DC02,DC03
+- name: create child domains
+  hosts: win_child_domains
   gather_facts: no
   tags:
   - windows
 
   tasks:
   - name: set DNS for the private adapter to point to the root domain
-    win_dns_client:
-      adapter_names:
-      - '{{ public_connection_name }}'
-      dns_servers:
-      - '{{ hostvars["DC01"]["ansible_host"] }}'
+    ansible.windows.win_dns_client:
+      adapter_names: '{{ network_connection_name }}'
+      ipv4_addresses: '{{ hostvars[groups["win_controller"][0]]["ansible_host"] }}'
 
-  - name: ensure domain creation feature is installed
-    win_feature:
-      name:
-      - AD-Domain-Services
-      - RSAT-ADDS
-      state: present
-    register: domain_feature_install
-
-  - name: reboot if required by feature install
-    win_reboot:
-    when: domain_feature_install.reboot_required
-
-  - name: create sub domain
-    win_domain_child:
+  - name: create child domain
+    microsoft.ad.domain_child:
       dns_domain_name: '{{ domain_name_prefix }}{{ domain_name }}'
-      domain_admin_username: '{{ domain_user_upn }}'
+      domain_admin_user: '{{ domain_user_upn }}'
       domain_admin_password: '{{ domain_password }}'
       safe_mode_password: '{{ domain_password }}'
-    register: domain_create
-
-  - name: reboot after creating sub domain
-    win_reboot:
-    when: domain_create.reboot_required
+      reboot: true
 
   - name: copy LDAPS certificate
-    win_copy:
+    ansible.windows.win_copy:
       src: '{{ playbook_dir }}/cert_setup/{{ inventory_hostname | lower }}.pfx'
       dest: C:\Windows\TEMP\ldaps.pfx
 
   - name: import LDAPS certificate
-    win_certificate_store:
+    ansible.windows.win_certificate_store:
       path: C:\Windows\TEMP\ldaps.pfx
       password: password
       key_exportable: no
@@ -289,13 +295,14 @@
     register: ldaps_cert_info
 
   - name: register LDAPS certificate
-    win_shell: |
-      $dse = [adsi]'LDAP://localhost/rootDSE'
-      [void]$dse.Properties['renewServerCertificate'].Add(1)
-      $dse.CommitChanges()
+    ansible.windows.win_powershell:
+      script: |
+        $dse = [adsi]'LDAP://localhost/rootDSE'
+        [void]$dse.Properties['renewServerCertificate'].Add(1)
+        $dse.CommitChanges()
     when: ldaps_cert_info is changed
+    become: yes
+    become_method: runas
     vars:
-      ansible_become: yes
-      ansible_become_method: runas
       ansible_become_user: '{{ domain_user_upn }}'
       ansible_become_pass: '{{ domain_password }}'

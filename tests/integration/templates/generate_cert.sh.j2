@@ -75,7 +75,7 @@ openssl req \
 
 echo "Generating DC01 LDAPS certificate"
 {% for host in ["DC01", "DC02", "DC03"] %}
-generate {{ host | lower }} {{ hostvars[host]["domain_prefix"] | default("") }}{{ domain_name }} sha256 ca
+generate {{ host | lower }} {{ hostvars[host]["domain_name_prefix"] | default("") }}{{ domain_name }} sha256 ca
 {% endfor %}
 
 touch complete.txt
